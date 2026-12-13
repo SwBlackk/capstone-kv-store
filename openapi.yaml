@@ -1,23 +1,43 @@
 openapi: 3.0.3
 info:
-  title: Streaming Service KV-Store API
+  title: Streaming Service KV-Store API (Observed, LWW & Resilient)
   description: >-
-    Специфікація REST API для розподіленого key-value сховища стрімінгової платформи
-    (підтримка профілів, історії переглядів, складених ключів та Consistent Hashing).
-  version: 1.0.0
+    Специфікація REST API для розподіленого key-value сховища з підтримкою Consistent Hashing,
+    фонового ребалансування, реплікації (Leader-Follower, N=3), LWW-версіонування,
+    наскрізного трасування (X-Trace-Id), метрик Prometheus, health-check/version ендпоінтів,
+    API throttling (429) та кешування.
+  version: 3.0.0
 servers:
   - url: http://localhost:8000
     description: Вузол-координатор (Coordinator Node)
 paths:
   /health:
     get:
-      summary: Перевірка стану вузла та режиму роботи кластера
+      summary: Health-check ендпоінт координатора або репліки шарда
       responses:
         '200':
-          description: Поточний статус вузла (single-node або sharded)
+          description: Стан вузла (status, role, uptime_sec, offset, живі репліки)
+  /version:
+    get:
+      summary: Інформація про версію збірки застосунку
+      responses:
+        '200':
+          description: Версія збірки, commit hash, дата збірки та ідентифікатор вузла
+  /metrics:
+    get:
+      summary: Метрики вузла у форматі Prometheus (latency histogram, RPS, error rate, lag, keys)
+      responses:
+        '200':
+          description: Текстовий формат Prometheus text exposition (text/plain)
   /tables:
     post:
-      summary: Реєстрація визначення нової таблиці
+      summary: Реєстрація визначення нової таблиці (синхронізується на всі репліки)
+      parameters:
+        - name: X-Trace-Id
+          in: header
+          required: false
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -48,7 +68,7 @@ paths:
           description: Перелік таблиць
   /shards/register:
     post:
-      summary: Автоматична реєстрація вузла-шарда у координаторі при старті
+      summary: Автоматична реєстрація репліки шарда у координаторі (із запуском фонового ребалансування для нового шарда)
       requestBody:
         required: true
         content:
@@ -56,31 +76,57 @@ paths:
             schema:
               type: object
               required:
-                - node_id
+                - shard_id
+                - replica_id
+                - replica_role
                 - url
               properties:
-                node_id:
+                shard_id:
                   type: string
-                  example: shard-1
+                  example: shard-3
+                replica_id:
+                  type: string
+                  example: shard-3-leader
+                replica_role:
+                  type: string
+                  enum: [leader, follower]
+                  example: leader
                 url:
                   type: string
-                  example: http://10.0.11.15:8001
+                  example: http://10.0.11.243:8004
       responses:
         '200':
-          description: Шард успішно додано до кільця
+          description: Репліку зареєстровано; для нового шарда ініційовано фонове ребалансування
   /shards:
     get:
-      summary: Стан зареєстрованих шардів та кільця Consistent Hashing
+      summary: Топологія кластера, стан реплік, лаг реплікації та розподіл ключів
       responses:
         '200':
-          description: Список активних шардів і кількість віртуальних вузлів
+          description: Стан усіх шардів і реплік
+  /rebalance/status:
+    get:
+      summary: Статус фонового ребалансування ключів при масштабуванні кластера
+      responses:
+        '200':
+          description: Поточний стан, кількість перевірених і перенесених ключів, історія міграцій
   /tables/{table_name}/items:
     post:
-      summary: CREATE — Збереження пари ключ-значення
+      summary: CREATE — Запис пари ключ-значення з LWW-версіонуванням, трасуванням та кворумом W
       parameters:
         - name: table_name
           in: path
           required: true
+          schema:
+            type: string
+        - name: w
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 2
+        - name: X-Trace-Id
+          in: header
+          required: false
           schema:
             type: string
       requestBody:
@@ -95,24 +141,31 @@ paths:
               properties:
                 pk:
                   type: string
-                  description: Partition Key
-                  example: user_alpha
+                  example: user_john
                 sk:
                   type: string
                   nullable: true
-                  description: Sort Key (опціонально)
-                  example: 2026-11-06T20:15:00
+                  example: '2026-12-03T20:15:00'
                 value:
                   type: object
                   example:
                     show: Stranger Things
                     duration_min: 45
+                client_timestamp:
+                  type: number
+                  nullable: true
+                  description: Опціональна Unix-мітка часу (сек) для перевірки Last-Write-Wins (LWW)
+                  example: 1796331300.5
       responses:
         '200':
-          description: Запис успішно збережено
+          description: Запис збережено або відхилено за правилом LWW (status=ignored_stale_lww)
+        '429':
+          description: Перевищено ліміт частоти запитів (API Throttling)
+        '503':
+          description: Не досягнуто кворуму запису W
   /tables/{table_name}/items/{pk}:
     get:
-      summary: READ — Читання значення за ключем або вибірка партиції
+      summary: READ — Читання значення за ключем із балансуванням, кворумом R, трасуванням і кешуванням
       parameters:
         - name: table_name
           in: path
@@ -129,13 +182,28 @@ paths:
           required: false
           schema:
             type: string
+        - name: r
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 1
+        - name: X-Trace-Id
+          in: header
+          required: false
+          schema:
+            type: string
       responses:
         '200':
-          description: Знайдений запис або відсортовані записи партиції
+          description: Знайдений запис із версією, LWW timestamp, trace_id та реплікою
         '404':
           description: Ключ не знайдено
+        '429':
+          description: Перевищено ліміт частоти запитів (API Throttling)
+        '503':
+          description: Не досягнуто кворуму читання R
     delete:
-      summary: DELETE — Видалення запису за ключем
+      summary: DELETE — Видалення запису (tombstone з LWW timestamp) через лідер та WAL
       parameters:
         - name: table_name
           in: path
@@ -152,14 +220,32 @@ paths:
           required: false
           schema:
             type: string
+        - name: w
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 2
+        - name: client_timestamp
+          in: query
+          required: false
+          schema:
+            type: number
+        - name: X-Trace-Id
+          in: header
+          required: false
+          schema:
+            type: string
       responses:
         '200':
-          description: Запис успішно видалено
+          description: Запис видалено з фіксацією LWW tombstone
         '404':
           description: Ключ не знайдено
+        '429':
+          description: Перевищено ліміт частоти запитів
   /tables/{table_name}/items/{pk}/exists:
     get:
-      summary: EXISTS — Перевірка наявності значення за ключем
+      summary: EXISTS — Перевірка наявності ключа на живих репліках шарда
       parameters:
         - name: table_name
           in: path
@@ -176,6 +262,30 @@ paths:
           required: false
           schema:
             type: string
+        - name: r
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 1
+        - name: X-Trace-Id
+          in: header
+          required: false
+          schema:
+            type: string
       responses:
         '200':
-          description: Статус існування ключа (exists true/false)
+          description: Статус існування ключа, версія, LWW timestamp і trace_id
+  /internal/wal:
+    get:
+      summary: Отримання записів append-only логу (WAL) лідера для досинхронізації фолловерів
+      parameters:
+        - name: since_offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 0
+      responses:
+        '200':
+          description: Список подій WAL з offset та lww_ts
