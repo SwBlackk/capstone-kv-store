@@ -1,0 +1,40 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  - job_name: "kv-coordinator"
+    static_configs:
+      - targets: ["10.0.1.146:8000"]
+        labels:
+          node: "coordinator-1"
+
+  - job_name: "kv-shards"
+    static_configs:
+      - targets: ["10.0.11.243:8001"]
+        labels:
+          shard: "shard-1"
+          replica: "shard-1-leader"
+      - targets: ["10.0.11.243:8002"]
+        labels:
+          shard: "shard-1"
+          replica: "shard-1-follower-1"
+      - targets: ["10.0.12.14:8003"]
+        labels:
+          shard: "shard-1"
+          replica: "shard-1-follower-2"
+      - targets: ["10.0.12.14:8001"]
+        labels:
+          shard: "shard-2"
+          replica: "shard-2-leader"
+      - targets: ["10.0.12.14:8002"]
+        labels:
+          shard: "shard-2"
+          replica: "shard-2-follower-1"
+      - targets: ["10.0.11.243:8003"]
+        labels:
+          shard: "shard-2"
+          replica: "shard-2-follower-2"

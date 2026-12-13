@@ -1,0 +1,29 @@
+groups:
+  - name: kv_store_critical_alerts
+    rules:
+      - alert: ReplicaNodeDown
+        expr: kv_node_up == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node down ({{ $labels.replica_id }})"
+          description: "Replica {{ $labels.replica_id }} of {{ $labels.shard_id }} is down > 10s."
+
+      - alert: HighP99Latency
+        expr: histogram_quantile(0.99, sum(rate(kv_request_duration_seconds_bucket{role="coordinator", operation=~"CREATE|READ"}[2m])) by (le, operation)) * 1000 > 8
+        for: 10s
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p99 latency > 8ms ({{ $labels.operation }})"
+          description: "Operation {{ $labels.operation }} p99 is {{ $value | printf \"%.2f\" }} ms."
+
+      - alert: HighReplicationLag
+        expr: kv_replication_lag_seconds > 5
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "High replication lag > 5s ({{ $labels.replica_id }})"
+          description: "Follower {{ $labels.replica_id }} lags behind leader by {{ $value | printf \"%.1f\" }} s."
